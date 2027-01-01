@@ -126,6 +126,48 @@ def test_a_version_made_elsewhere_is_never_replaced(app):
     assert world.repo["mail/index.html"] == b"desktop 2"
 
 
+def test_a_failed_save_is_tried_again(app):
+    page, world = app
+    page.evaluate("window.realFetch = window.fetch; window.fetch = async () => { throw new TypeError('no network'); }; 1")
+    put_tab(page, {"id": "todo", "label": "Todo", "html": "1"})
+    page.wait_for_timeout(3500)
+    assert world.repo == {}
+    page.evaluate("window.fetch = window.realFetch; document.dispatchEvent(new Event('visibilitychange')); 1")  # back to the app
+    page.wait_for_timeout(3500)
+    assert world.repo == {"todo/index.html": b"1"}
+    page.evaluate("window.fetch = async () => { throw new TypeError('no network'); }; window.delays = []; const real = window.setTimeout; window.setTimeout = (f, ms) => { delays.push(ms); return real(f, ms); }; 1")
+    put_tab(page, {"id": "todo", "label": "Todo", "html": "2"})
+    page.wait_for_timeout(3500)
+    assert 300000 in page.evaluate("delays")  # and without leaving the app
+
+
+@pytest.mark.parametrize("change", ["set_tab", "update_tab", "set_tab_file", "paste", "restore"])
+def test_every_way_to_change_a_tab_is_saved(app, change):
+    page, world = app
+    put_tab(page, {"id": "t", "label": "T", "html": "<p>1</p>"})
+    page.wait_for_timeout(3500)
+    call = lambda tool, params: page.evaluate("([tool, params]) => executeToolCall({ tool, params })", [tool, params])
+    if change == "set_tab":
+        call("set_tab", {"id": "t", "label": "T", "html": "<p>2</p>"})
+    elif change == "update_tab":
+        call("update_tab", {"tab_id": "t", "old_text": "1", "new_text": "2"})
+    elif change == "set_tab_file":
+        put_tab(page, {"id": "t", "label": "T", "html": "<p>1</p>", "project": {"projectId": "1", "entryPath": "index.html", "files": {}}})
+        call("set_tab_file", {"tab_id": "t", "path": "index.html", "content": "<p>2</p>", "mime_type": "text/html"})
+    elif change == "paste":
+        put_tab(page, {"id": "t", "label": "T", "html": "<p>2</p>", "shared": True, "trusted": True})
+    else:
+        put_tab(page, {"id": "t", "label": "T", "html": "<p>3</p>"})
+        page.wait_for_timeout(3500)
+        page.on("dialog", lambda d: d.accept())
+        page.evaluate("restoreTabSnapshot(getHistory().find(e => e.tab.html === '<p>1</p>').historyId)")
+        page.wait_for_timeout(3500)
+        assert world.repo["t/index.html"] == b"<p>1</p>"
+        return
+    page.wait_for_timeout(3500)
+    assert world.repo["t/index.html"] == b"<p>2</p>", world.repo
+
+
 def test_no_token_no_request(app):
     page, world = app
     page.evaluate("localStorage.removeItem('github_token')")

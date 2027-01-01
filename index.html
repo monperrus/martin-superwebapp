@@ -2190,10 +2190,11 @@ function tabRepositoryFiles(tab) {
   return files;
 }
 
+const AUTOSAVE_RETRY_MS = 5 * 60000;
 let autosaveTimer = null, autosaveRunning = null, autosaveConflicts = '';
 function scheduleAutosave(delay = 3000) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(autosaveTabs, delay); }
 function autosaveTabs() {
-  const run = () => saveTabsToGithub().catch(error => setStatus(`Not saved to GitHub: ${error.message}`, { spinner: false }));
+  const run = () => saveTabsToGithub().catch(error => { setStatus(`Not saved to GitHub: ${error.message}`, { spinner: false }); scheduleAutosave(AUTOSAVE_RETRY_MS); });
   // One window at a time; without locks, one run at a time in this window.
   autosaveRunning = (autosaveRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
   return autosaveRunning;
@@ -2381,6 +2382,7 @@ async function init() {
     sendButton.disabled = false;
     scheduleAutosave();
     window.addEventListener('online', () => scheduleAutosave());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleAutosave(); });
   } catch (error) {
     storageError(error);
     sendButton.disabled = true;

@@ -6,9 +6,11 @@ Use **Paste** in the Build header to replace an existing tab with a complete pas
 
 **Live demo:** https://monperrus.github.io/martin-superwebapp/
 
+A push to `main` updates that address. Martin's own copy, https://www.monperrus.net/martin/superapp/index.html, is updated by `./deploy.sh` (over ssh). Each address has its own storage.
+
 ## Automatic saving
 
-With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws_apps`), every change of a tab is committed to `<tab id>/` of that repository a few seconds later, or when the phone is online again. An imported PWA is saved with all its files. A file that also changed in the repository since the last save is not replaced: the Build tab names it, and Share → GitHub replaces it on purpose. Deleting a tab deletes nothing in the repository. What the tabs store (`localStorage`) is not saved.
+With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws_apps`), every change of a tab is committed to `<tab id>/` of that repository a few seconds later, when the app is opened or shown again, or when the phone is online again; a save that failed is tried again every 5 minutes. An imported PWA is saved with all its files. A file that also changed in the repository since the last save is not replaced: the Build tab names it, and Share → GitHub replaces it on purpose. Deleting a tab deletes nothing in the repository. What the tabs store (`localStorage`) is not saved.
 
 ## Inference relay
 
