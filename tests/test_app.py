@@ -24,6 +24,7 @@ def sha(data):
 class World:
     def __init__(self):
         self.repo, self.puts, self.relay, self.polls, self.posts = {}, [], [], 0, []
+        self.site: dict[str, bytes] = {}
         self.before_blob, self.damage = None, lambda data: data
 
     def handle(self, route):
@@ -41,6 +42,12 @@ class World:
                 self.polls += 1
             status, body = self.relay.pop(0)
             return route.fulfill(status=status, body=json.dumps(body), content_type="application/json")
+        if url.startswith("https://site.example/app/"):
+            name = path.removeprefix("/app/") or "index.html"
+            if name not in self.site:
+                return route.fulfill(status=404, headers={"access-control-allow-origin": "*"})
+            kind = {**TYPES, ".css": "text/css", ".png": "image/png"}[Path(name).suffix]
+            return route.fulfill(body=self.site[name], content_type=kind, headers={"access-control-allow-origin": "*"})
         if "/git/trees/" in url:
             tree = [{"path": p, "type": "blob", "sha": sha(d)} for p, d in self.repo.items()]
             return self.json(route, {"tree": tree, "truncated": False})
@@ -333,12 +340,59 @@ def test_an_app_of_the_repository_is_added(app, trusted):
     assert page.is_disabled("#add-app-btn")
 
 
-def test_an_app_of_several_files_is_not_offered(app):
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+SITE = {
+    "index.html": b"""<!DOCTYPE html><html><head><link rel=modulepreload href="js/b.js"><link rel=stylesheet href="css/a.css">
+<script src="js/classic.js"></script><script type=module crossorigin src="js/a.js"></script></head>
+<body><img id=i src="img/p%20q.png"><p id=out></p><script>document.title = typeof classic</script></body></html>""",
+    "js/classic.js": "window.classic = 'é </script>'".encode(),
+    "js/a.js": b"""import{b as x,same}from"./b.js";import"./side.js";const c=await import("./c.js");
+import * as again from './b.js';document.getElementById('out').textContent=[x,c.default,window.side,same===again.same,classic].join(' ')""",
+    "js/b.js": b"""import './a2.js';export const b='b',same={};const text='no file: from "./none.js"'""",
+    "js/a2.js": b"import {b} from './b.js';export const f=()=>b",  # a circle
+    "js/side.js": b"window.side='side'", "js/c.js": b"export default 'c'",
+    "css/a.css": b"@import 'more.css';body{background:url(../img/p%20q.png)}", "css/more.css": b"p{color:rgb(1,2,3)}",
+    "img/p q.png": PNG,
+}
+
+
+def check_site(page, tab):
+    frame = page.frame_locator(f"#pane-{tab} iframe")
+    frame.get_by_text("b c side true é </script>").wait_for()
+    assert frame.locator("#out").evaluate("e => getComputedStyle(e).color") == "rgb(1, 2, 3)"
+    assert "data:image/png" in frame.locator("body").evaluate("e => getComputedStyle(e).backgroundImage")
+    assert frame.locator("#i").evaluate("e => e.decode().then(() => e.naturalWidth)") == 1
+    assert frame.locator("body").evaluate("() => document.title") == "string"
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_an_app_of_several_files_is_added(app, trusted):
     page, world = app
-    world.repo.update({"pwa/index.html": b"<script src=a.js></script>", "pwa/a.js": b"1"})
-    page.click("#add-btn")
-    page.wait_for_function("document.getElementById('add-status').textContent.includes('several files: pwa.')")
-    assert page.is_disabled("#add-app-btn")
+    world.repo.update({f"site/{path}": data for path, data in SITE.items()})
+    world.repo.update({"site/project.json": b"{}", "site/tests/t.py": b""})
+    add(page, "site", trusted)
+    page.wait_for_selector("#pane-site.active")
+    check_site(page, "site")
+    frame = page.frame_locator("#pane-site iframe").locator("body")
+    can_read = frame.evaluate("() => { try { return localStorage.getItem('github_token'); } catch { return null; } }")
+    assert can_read == ("t" if trusted else None)
+    assert save(page) == NOTHING and world.puts == []
+    world.repo["site/js/c.js"] = b"export default 'c2'"
+    assert save(page)["pulled"] == ["site/js/c.js"]
+    page.click("text=Load it")
+    page.frame_locator("#pane-site iframe").get_by_text("b c2 side").wait_for()
+
+
+def test_a_site_is_imported(app):
+    page, world = app
+    world.site = SITE
+    page.click("#import-btn")
+    page.fill("#import-url-input", "https://site.example/app/")
+    page.click("#inspect-import-btn")
+    page.wait_for_selector("#import-preview.visible")
+    page.click("#confirm-import-btn")
+    page.wait_for_selector("#pane-site-example.active")
+    check_site(page, "site-example")
 
 
 def test_a_damaged_app_is_not_added(app):
