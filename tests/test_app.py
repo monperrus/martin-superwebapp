@@ -24,6 +24,7 @@ def sha(data):
 class World:
     def __init__(self):
         self.repo, self.puts, self.relay, self.polls, self.posts = {}, [], [], 0, []
+        self.before_blob, self.damage = None, lambda data: data
 
     def handle(self, route):
         request = route.request
@@ -43,6 +44,11 @@ class World:
         if "/git/trees/" in url:
             tree = [{"path": p, "type": "blob", "sha": sha(d)} for p, d in self.repo.items()]
             return self.json(route, {"tree": tree, "truncated": False})
+        if "/git/blobs/" in url:
+            if self.before_blob:
+                self.before_blob()
+            data = next(d for d in self.repo.values() if sha(d) == path.split("/")[-1])
+            return self.json(route, {"encoding": "base64", "content": base64.encodebytes(self.damage(data)).decode()})
         if "/contents/" in url and request.method == "PUT":
             name, body = path.split("/contents/")[1], request.post_data_json
             if name in self.repo and body.get("sha") != sha(self.repo[name]):
@@ -86,7 +92,7 @@ def put_tab(page, tab):
 
 
 def save(page):
-    return page.evaluate("saveTabsToGithub()")
+    return page.evaluate("syncTabsWithGithub()")
 
 
 def test_a_change_is_saved_without_asking(app):
@@ -110,20 +116,184 @@ def test_all_files_of_an_imported_app_are_saved(app):
     assert world.repo == {"pwa/index.html": b"x", "pwa/assets/a b.png-2": data}
 
 
-def test_a_version_made_elsewhere_is_never_replaced(app):
+NOTHING = {"saved": [], "pulled": [], "conflicts": []}
+
+
+def html(page, tab="t"):
+    """Stored on the phone, not only in memory."""
+    return page.evaluate("async id => (await loadTabs()).find(t => t.id === id).html", tab)
+
+
+def agreed(page, world, content="<p>1</p>", **more):
+    put_tab(page, {"id": "t", "label": "T", "html": content, **more})
+    save(page)
+    assert world.repo["t/index.html"] == content.encode()
+
+
+def shown(page, tab="t"):
+    return page.evaluate("id => tabIframes[id].srcdoc", tab)
+
+
+def test_a_change_in_the_repository_comes_to_the_phone(app):
+    page, world = app
+    agreed(page, world, shared=True, trusted=True)
+    world.repo["t/index.html"] = "<p>\ufeffé2</p>".encode()
+    assert save(page) == {**NOTHING, "pulled": ["t/index.html"]}
+    assert html(page) == shown(page) == "<p>\ufeffé2</p>"  # never opened: shown at once
+    tab = page.evaluate("getTabs()[0]")
+    assert (tab["label"], tab["shared"], tab["trusted"]) == ("T", True, True)
+    assert page.evaluate("getHistory()[0].prompt") == "Updated from mws_apps"
+    assert save(page) == NOTHING and len(world.puts) == 1  # and it does not go back
+
+
+def test_it_comes_by_itself_when_the_app_is_shown(app):
+    page, world = app
+    agreed(page, world)
+    page.wait_for_timeout(3500)
+    world.repo["t/index.html"] = b"<p>2</p>"
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange')); 1")
+    page.wait_for_timeout(4000)
+    assert html(page) == "<p>2</p>"
+
+
+def test_a_tab_in_use_is_not_reloaded(app):
+    page, world = app
+    agreed(page, world, "<input id=draft>")
+    page.evaluate("activateTab('t')")
+    frame = next(f for f in page.frames if f.parent_frame)
+    frame.fill("#draft", "my draft")
+    world.repo["t/index.html"] = b"<p>2</p>"
+    assert save(page)["pulled"] == ["t/index.html"]
+    page.evaluate("activateTab('build'); window.dispatchEvent(new Event('focus')); 1")
+    page.wait_for_timeout(500)
+    assert page.is_hidden("#tab-notice")
+    page.evaluate("activateTab('t')")
+    assert frame.input_value("#draft") == "my draft" and "new version" in page.inner_text("#tab-notice")
+    page.click("text=Load it")
+    assert shown(page) == "<p>2</p>" and page.is_hidden("#tab-notice")
+    page.evaluate("executeToolCall({ tool: 'update_tab', params: { tab_id: 't', old_text: '2', new_text: '3' } })")
+    assert shown(page) == "<p>3</p>" and page.is_hidden("#tab-notice")  # the builder's own changes show at once
+
+
+def test_a_tab_in_use_in_another_window_is_not_reloaded(app):
+    page, world = app
+    agreed(page, world, "<input id=draft>")
+    other = page.context.new_page()
+    other.goto(APP + "index.html")
+    other.wait_for_function("!document.getElementById('send-btn').disabled")
+    other.evaluate("activateTab('t')")
+    frame = next(f for f in other.frames if f.parent_frame)
+    frame.fill("#draft", "my draft")
+    world.repo["t/index.html"] = b"<p>2</p>"
+    save(page)
+    other.wait_for_selector("#tab-notice:not([hidden])")
+    assert frame.input_value("#draft") == "my draft"
+
+
+def test_a_window_with_old_tabs_does_not_bring_them_back(app):
+    page, world = app
+    agreed(page, world)
+    old = page.evaluate("getTabs()")
+    world.repo["t/index.html"] = b"<p>2</p>"
+    save(page)
+    page.evaluate("old => { tabs = old; }", old)  # a window that missed the message of the other one
+    assert save(page) == NOTHING and world.repo["t/index.html"] == b"<p>2</p>"
+
+
+@pytest.mark.parametrize("button, kept", [("Keep this one", "phone"), ("Take mws_apps's", "laptop")])
+def test_changed_on_both_sides(app, button, kept):
+    page, world = app
+    agreed(page, world)
+    world.repo["t/index.html"] = b"laptop"
+    put_tab(page, {"id": "t", "label": "T", "html": "phone"})
+    for _ in range(2):  # nothing moves, however often it runs
+        assert save(page) == {**NOTHING, "conflicts": ["t/index.html"]}
+    assert world.repo["t/index.html"] == b"laptop" and html(page) == "phone"
+    assert page.inner_text("#messages").count("Changed both here") == 1
+    page.evaluate("activateTab('t')")
+    page.click(f"text={button}")
+    page.wait_for_selector("#tab-notice", state="hidden")
+    page.wait_for_timeout(500)
+    assert world.repo["t/index.html"].decode() == html(page) == shown(page) == kept
+    assert save(page) == NOTHING
+    assert "phone" in page.evaluate("getHistory().map(e => e.tab.html)")
+
+
+def test_never_agreed_is_a_conflict(app):
     page, world = app
     world.repo["mail/index.html"] = b"desktop"
     put_tab(page, {"id": "mail", "label": "M", "html": "phone"})
     assert save(page)["conflicts"] == ["mail/index.html"]
     world.repo["mail/index.html"] = b"phone"  # settled: the same on both sides
-    assert save(page) == {"saved": [], "conflicts": []}
-    put_tab(page, {"id": "mail", "label": "M", "html": "phone 2"})
-    assert save(page)["saved"] == ["mail/index.html"]
-    world.repo["mail/index.html"] = b"desktop 2"
-    assert save(page) == {"saved": [], "conflicts": []}  # nothing changed here
-    put_tab(page, {"id": "mail", "label": "M", "html": "phone 3"})
-    assert save(page)["conflicts"] == ["mail/index.html"]
-    assert world.repo["mail/index.html"] == b"desktop 2"
+    assert save(page) == NOTHING
+
+
+def test_an_edit_during_the_download_is_kept(app):
+    page, world = app
+    agreed(page, world)
+    world.repo["t/index.html"] = b"<p>laptop</p>"
+    page.evaluate("""() => { const real = window.fetch; window.fetch = async (...a) => { const r = await real(...a);
+      if (String(a[0]).includes('/git/blobs/')) { window.fetch = real; const t = { id: 't', label: 'T', html: '<p>phone</p>' }; await commitTabMutation([t], t, 'x', null, t); } return r; }; }""")
+    assert save(page) == NOTHING and html(page) == "<p>phone</p>"
+    assert save(page)["conflicts"] == ["t/index.html"]
+
+
+def test_nothing_changes_under_the_builder(app):
+    page, world = app
+    agreed(page, world)
+    world.repo["t/index.html"] = b"<p>2</p>"
+    page.evaluate("lockInput()")
+    assert save(page) == NOTHING and html(page) == "<p>1</p>"
+    page.evaluate("unlockInput()")
+    assert save(page)["pulled"] == ["t/index.html"]
+
+
+@pytest.mark.parametrize("damage, error", [(lambda d: d[:-1], "arrived damaged"), (None, "not UTF-8")])
+def test_a_bad_file_is_refused(app, damage, error):
+    page, world = app
+    agreed(page, world)
+    world.repo["t/index.html"] = b"<p>2</p>" if damage else b"\xff\xfe"
+    world.damage = damage or world.damage
+    with pytest.raises(Exception, match=error):
+        save(page)
+    assert html(page) == "<p>1</p>"
+
+
+def test_deletions_and_folders_without_a_tab(app):
+    page, world = app
+    agreed(page, world)
+    del world.repo["t/index.html"]
+    world.repo["other/index.html"] = b"x"
+    assert save(page) == NOTHING and html(page) == "<p>1</p>"
+    assert page.evaluate("getTabs().map(t => t.id)") == ["t"]
+    put_tab(page, {"id": "t", "label": "T", "html": "<p>2</p>"})
+    assert save(page)["saved"] == ["t/index.html"]
+
+
+def test_files_about_a_tab_are_left_in_the_repository(app):
+    page, world = app
+    agreed(page, world)
+    world.repo.update({"t/tests/test_t.py": b"x", "t/README.md": b"x"})
+    assert save(page) == NOTHING
+
+
+def test_an_app_of_several_files_changes_as_a_whole(app):
+    page, world = app
+    files = {"a.js": {"base64": base64.b64encode(b"a1").decode(), "type": "text/x-mine"}}
+    agreed(page, world, "x", project={"projectId": "1", "entryPath": "index.html", "files": files})
+    world.repo.update({"t/index.html": b"x2", "t/a.js": b"a2", "t/new/b.css": b"b", "t/project.json": b"{}", "t/tests/t.py": b""})
+    assert sorted(save(page)["pulled"]) == ["t/a.js", "t/index.html", "t/new/b.css"]
+    tab = page.evaluate("getTabs()[0]")
+    got = {k: (base64.b64decode(f["base64"]), f["type"], f["size"]) for k, f in tab["project"]["files"].items()}
+    assert got == {"a.js": (b"a2", "text/x-mine", 2), "new/b.css": (b"b", "text/css", 1)} and tab["html"] == "x2"
+    assert save(page) == NOTHING
+    world.repo["t/a.js"] = b"a3"
+    put_tab(page, {**tab, "html": "phone"})  # one file changed on each side: no mix of the two
+    assert sorted(save(page)["conflicts"]) == ["t/a.js", "t/index.html"]
+    assert world.repo["t/index.html"] == b"x2"
+    page.evaluate("settleConflict('t', 'repository')")
+    assert html(page) == "x2" and world.repo["t/a.js"] == b"a3"
+    assert save(page) == NOTHING
 
 
 def test_a_failed_save_is_tried_again(app):
@@ -172,7 +342,7 @@ def test_no_token_no_request(app):
     page, world = app
     page.evaluate("localStorage.removeItem('github_token')")
     put_tab(page, {"id": "todo", "label": "Todo", "html": "1"})
-    assert save(page) == {"saved": [], "conflicts": []} and world.repo == {}
+    assert save(page) == NOTHING and world.repo == {}
 
 
 def configure(page):

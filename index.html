@@ -59,6 +59,10 @@ body {
 .tab-pane iframe { flex: 1; width: 100%; border: none; min-height: 0; display: block; }
 
 /* ── Bottom nav ───────────────────────────────────────────── */
+#tab-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--accent); background: var(--code-bg); font-size: 14px; }
+#tab-notice[hidden] { display: none; }
+#tab-notice span { flex: 1 1 160px; }
+#tab-notice button { min-height: 44px; padding: 6px 12px; border: 1px solid var(--accent); border-radius: 8px; background: none; color: var(--accent); font: inherit; }
 .bottom-nav {
   height: var(--nav-h);
   /* Keep the nav visible above the iOS home indicator / Android gesture bar. */
@@ -384,6 +388,7 @@ body {
 
   </div>
 
+  <div id="tab-notice" role="status" hidden></div>
   <nav class="bottom-nav" id="bottom-nav">
     <!-- Dynamic tab buttons inserted before Build -->
     <button class="nav-btn active" data-tab="build" id="nav-btn-build">
@@ -513,7 +518,7 @@ const DEFAULT_TIMEOUT_MIN = 3;
 const GITHUB_TOKEN_KEY = 'github_token';
 const GITHUB_APPS_OWNER = 'monperrus';
 const GITHUB_APPS_REPO = 'mws_apps';
-const GITHUB_SAVED_KEY = 'msw_github_saved'; // path in the repository -> git hash of what this installation saved last
+const GITHUB_SAVED_KEY = 'msw_github_saved'; // path in the repository -> git hash on which it and this installation last agreed
 const INSTALLATION_ID_KEY = 'msw_installation_id';
 const USERNAME_KEY = 'msw_username';
 const CONFIGS_KEY     = 'agent_configs';
@@ -650,7 +655,7 @@ async function commitTabMutation(nextTabs, tab, prompt, previousTab, currentTab)
   });
   tabs = clone(nextTabs); historyEntries = await loadHistory();
   storageChannel?.postMessage({ type: 'tabs-changed' });
-  scheduleAutosave();
+  scheduleSync();
   if (!persistenceRequested) { persistenceRequested = true; navigator.storage?.persist?.().then(granted => { const tx = appDatabase.transaction('meta', 'readwrite'); tx.objectStore('meta').put({ key: 'persistence', value: !!granted, checkedAt: Date.now() }); return transactionDone(tx); }).catch(() => {}); }
 }
 
@@ -673,6 +678,19 @@ function readOnlyTabError(tab) {
 function setTabIframeSandbox(iframe, tab) {
   if (!tab.shared) { iframe.removeAttribute('sandbox'); return; }
   iframe.setAttribute('sandbox', tab.trusted ? 'allow-scripts allow-forms allow-modals allow-same-origin' : 'allow-scripts allow-forms allow-modals');
+}
+// What the iframe of a tab was loaded with. A version that came from elsewhere while the tab is in use waits for a tap.
+function tabVersionKey(tab) {
+  const files = Object.entries(tab.project?.files || {}).map(([path, file]) => `${path} ${file.hash || file.base64}`).sort();
+  return JSON.stringify([!!tab.shared, !!tab.trusted, tab.html, tab.project?.projectId, files]);
+}
+function loadTabInto(iframe, tab) {
+  if (!iframe) return;
+  setTabIframeSandbox(iframe, tab);
+  if (isBundledTab(tab)) { iframe.removeAttribute('srcdoc'); iframe.src = projectEntryUrl(tab); }
+  else { iframe.removeAttribute('src'); iframe.srcdoc = tab.html; }
+  iframe.loadedVersion = tabVersionKey(tab);
+  updateTabNotice();
 }
 function bundledTabSize(tab) {
   if (!isBundledTab(tab)) return (tab?.html || '').length;
@@ -1259,7 +1277,7 @@ async function executeToolCall(tc) {
         tabs[index] = updatedTab;
         await commitTabMutation(tabs, updatedTab, activePrompt, previousTab, updatedTab);
         renderNavTabs();
-        if (tabIframes[updatedTab.id]) tabIframes[updatedTab.id].src = projectEntryUrl(updatedTab);
+        loadTabInto(tabIframes[updatedTab.id], updatedTab);
         result = { success: true, tab_id: updatedTab.id, path };
         break;
       }
@@ -1273,7 +1291,7 @@ async function executeToolCall(tc) {
         const updatedTab = clone(tab); delete updatedTab.project.files[path]; tabs[index] = updatedTab;
         await commitTabMutation(tabs, updatedTab, activePrompt, tab, updatedTab);
         renderNavTabs();
-        if (tabIframes[updatedTab.id]) tabIframes[updatedTab.id].src = projectEntryUrl(updatedTab);
+        loadTabInto(tabIframes[updatedTab.id], updatedTab);
         result = { success: true, tab_id: updatedTab.id, path };
         break;
       }
@@ -1288,12 +1306,7 @@ async function executeToolCall(tc) {
         const savedTab = tabs[idx >= 0 ? idx : tabs.length - 1];
         await commitTabMutation(tabs, savedTab, activePrompt, previousTab, savedTab);
         renderNavTabs();
-        const existingIframe = tabIframes[params.id];
-        if (existingIframe) {
-          setTabIframeSandbox(existingIframe, savedTab);
-          if (isBundledTab(savedTab)) { existingIframe.removeAttribute('srcdoc'); existingIframe.src = projectEntryUrl(savedTab); }
-          else existingIframe.srcdoc = params.html;
-        }
+        loadTabInto(tabIframes[params.id], savedTab);
         result = { success: true, id: params.id, label: params.label, action: idx >= 0 ? 'updated' : 'created' };
         break;
       }
@@ -1315,12 +1328,7 @@ async function executeToolCall(tc) {
         tabs[idx] = updatedTab;
         await commitTabMutation(tabs, updatedTab, activePrompt, tab, updatedTab);
         renderNavTabs();
-        const existingIframe = tabIframes[updatedTab.id];
-        if (existingIframe) {
-          setTabIframeSandbox(existingIframe, updatedTab);
-          if (isBundledTab(updatedTab)) { existingIframe.removeAttribute('srcdoc'); existingIframe.src = projectEntryUrl(updatedTab); }
-          else existingIframe.srcdoc = updatedTab.html;
-        }
+        loadTabInto(tabIframes[updatedTab.id], updatedTab);
         result = { success: true, id: updatedTab.id, label: updatedTab.label, action: 'updated' };
         break;
       }
@@ -1457,6 +1465,25 @@ async function processUserMessage(userText) {
 // ============================================================
 let activeTab = 'build';
 const tabIframes = {};
+const usedTabs = new Set(); // shown since this window was opened: they may hold a draft or a recording
+function updateTabNotice() {
+  const notice = document.getElementById('tab-notice'), tab = getTabs().find(t => t.id === activeTab), iframe = tabIframes[activeTab];
+  const buttons = [];
+  let text = '';
+  const button = (label, action) => { const b = document.createElement('button'); b.textContent = label; b.onclick = action; buttons.push(b); };
+  if (tab && iframe && iframe.loadedVersion !== tabVersionKey(tab)) {
+    text = `${tab.label} has a new version.`;
+    button('Load it', () => { loadTabInto(iframe, getTabs().find(t => t.id === tab.id)); });
+  } else if (tab && syncConflicts.has(tab.id)) {
+    text = `${tab.label} changed here and in ${GITHUB_APPS_REPO}.`;
+    button('Keep this one', () => settleConflict(tab.id, 'here'));
+    button(`Take ${GITHUB_APPS_REPO}'s`, () => settleConflict(tab.id, 'repository'));
+  }
+  const label = document.createElement('span');
+  label.textContent = text;
+  notice.replaceChildren(label, ...buttons);
+  notice.hidden = !text;
+}
 
 function renderNavTabs() {
   const nav = document.getElementById('bottom-nav');
@@ -1480,11 +1507,7 @@ function renderNavTabs() {
   tabs.forEach(tab => {
     const existing = tabIframes[tab.id];
     if (existing) {
-      if (isBundledTab(tab)) {
-        const src = projectEntryUrl(tab);
-        if (existing.src !== src) { existing.removeAttribute('srcdoc'); existing.src = src; }
-      } else if (existing.srcdoc !== tab.html) existing.srcdoc = tab.html;
-      setTabIframeSandbox(existing, tab);
+      if (existing.loadedVersion !== tabVersionKey(tab) && !usedTabs.has(tab.id)) loadTabInto(existing, tab);
       return;
     }
     if (document.getElementById(`pane-${tab.id}`)) return;
@@ -1494,12 +1517,12 @@ function renderNavTabs() {
     const iframe = document.createElement('iframe');
     // Shared documents are arbitrary third-party HTML. Keep them isolated from
     // this app's localStorage (which can include API keys) and parent document.
-    setTabIframeSandbox(iframe, tab);
-    if (isBundledTab(tab)) iframe.src = projectEntryUrl(tab); else iframe.srcdoc = tab.html;
+    loadTabInto(iframe, tab);
     pane.appendChild(iframe);
     document.getElementById('tab-content').appendChild(pane);
     tabIframes[tab.id] = iframe;
   });
+  updateTabNotice();
 }
 
 async function refreshTabsFromDatabase() {
@@ -1535,8 +1558,7 @@ function activateTab(id) {
       pane.className = 'tab-pane';
       pane.id = `pane-${id}`;
       const iframe = document.createElement('iframe');
-      setTabIframeSandbox(iframe, tab);
-      if (isBundledTab(tab)) iframe.src = projectEntryUrl(tab); else iframe.srcdoc = tab.html;
+      loadTabInto(iframe, tab);
       pane.appendChild(iframe);
       document.getElementById('tab-content').appendChild(pane);
       tabIframes[id] = iframe;
@@ -1547,6 +1569,8 @@ function activateTab(id) {
   const btn = document.getElementById(`nav-btn-${id}`);
   if (btn) btn.classList.add('active');
   activeTab = id;
+  if (id !== 'build') usedTabs.add(id);
+  updateTabNotice();
 }
 
 // ============================================================
@@ -1590,7 +1614,7 @@ async function replaceTabFromPaste() {
     await commitTabMutation(currentTabs, replacement, 'Replaced by pasted HTML', previousTab, replacement);
     renderNavTabs();
     const iframe = tabIframes[id];
-    if (iframe) { setTabIframeSandbox(iframe, replacement); iframe.removeAttribute('src'); iframe.srcdoc = replacement.html; }
+    loadTabInto(iframe, replacement);
     activateTab(id); closePasteModal();
     addMessage('system', `Replaced "${replacement.label}" with pasted HTML.`);
   } catch (error) { storageError(error); }
@@ -2066,9 +2090,7 @@ async function importSharedTab() {
     await commitTabMutation(tabs, importedTab, sharedVersion.prompt, previousTab, importedTab);
     const iframe = tabIframes[tab.id] || document.querySelector(`#pane-${CSS.escape(tab.id)} iframe`);
     if (iframe) {
-      setTabIframeSandbox(iframe, importedTab);
-      if (isBundledTab(importedTab)) { iframe.removeAttribute('srcdoc'); iframe.src = projectEntryUrl(importedTab); }
-      else iframe.srcdoc = tab.html;
+      loadTabInto(iframe, importedTab);
     }
     refreshTabsFromDatabase();
     activateTab(tab.id);
@@ -2168,14 +2190,9 @@ function closeHistoryModal() {
   document.getElementById('history-modal').classList.remove('open');
 }
 
-// ── Autosave: every tab has one home, <tab id>/ in the repository of the apps ──
+// ── Synchronization: every tab has one home, <tab id>/ in the repository of the apps ──
 function getGithubSaved() { try { return JSON.parse(localStorage.getItem(GITHUB_SAVED_KEY)) || {}; } catch { return {}; } }
 function recordGithubSaved(path, sha) { localStorage.setItem(GITHUB_SAVED_KEY, JSON.stringify({ ...getGithubSaved(), [path]: sha })); }
-function bytesToBase64(bytes) {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  return btoa(binary);
-}
 async function gitBlobSha(bytes) {
   const head = new TextEncoder().encode(`blob ${bytes.length}\0`), blob = new Uint8Array(head.length + bytes.length);
   blob.set(head); blob.set(bytes, head.length);
@@ -2190,56 +2207,147 @@ function tabRepositoryFiles(tab) {
   return files;
 }
 
-const AUTOSAVE_RETRY_MS = 5 * 60000;
-let autosaveTimer = null, autosaveRunning = null, autosaveConflicts = '';
-function scheduleAutosave(delay = 3000) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(autosaveTabs, delay); }
-function autosaveTabs() {
-  const run = () => saveTabsToGithub().catch(error => { setStatus(`Not saved to GitHub: ${error.message}`, { spinner: false }); scheduleAutosave(AUTOSAVE_RETRY_MS); });
+const SYNC_RETRY_MS = 5 * 60000, SYNC_BUSY_MS = 30000;
+// Files of a folder of the repository that are about the app, not part of it
+const NOT_IN_TAB = /^(?:project\.json|README\.md|tests\/)/;
+const FILE_TYPES = { html: 'text/html', css: 'text/css', js: 'application/javascript', mjs: 'application/javascript', json: 'application/json', svg: 'image/svg+xml',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', ico: 'image/x-icon', woff2: 'font/woff2', txt: 'text/plain' };
+let syncTimer = null, syncRunning = null, syncReport = '';
+const syncConflicts = new Map(); // tab id -> [{ path, here, repository }]: git hashes of the two versions
+
+function scheduleSync(delay = 3000) { clearTimeout(syncTimer); syncTimer = setTimeout(syncTabs, delay); }
+function syncTabs() {
+  const run = () => syncTabsWithGithub().catch(error => { if (!isProcessing) setStatus(`Not synchronized with GitHub: ${error.message}`, { spinner: false }); scheduleSync(SYNC_RETRY_MS); });
   // One window at a time; without locks, one run at a time in this window.
-  autosaveRunning = (autosaveRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
-  return autosaveRunning;
+  syncRunning = (syncRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
+  return syncRunning;
 }
 
-// Saves what changed here since the last save. A file that changed in the repository meanwhile is left as it is there.
-async function saveTabsToGithub() {
+// The side that changed since the last synchronization wins; if both did, nothing moves until settleConflict().
+// getGithubSaved() holds the hash on which both sides last agreed.
+async function syncTabsWithGithub() {
+  const done = { saved: [], pulled: [], conflicts: [] };
   const token = localStorage.getItem(GITHUB_TOKEN_KEY)?.trim();
-  if (!token || !navigator.onLine) return { saved: [], conflicts: [] };
+  if (!token || !navigator.onLine) return done;
   const api = `https://api.github.com/repos/${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}`;
   const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
-  const pending = [], conflicts = [], saved = [];
-  for (const tab of getTabs()) {
-    for (const [path, bytes] of tabRepositoryFiles(tab)) {
-      const sha = await gitBlobSha(bytes);
-      if (getGithubSaved()[path] !== sha) pending.push({ tab, path, bytes, sha });
+  const get = async path => {
+    const response = await fetch(`${api}/${path}`, { headers, credentials: 'omit', cache: 'no-store' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.message || `GitHub returned ${response.status}`);
+    return body;
+  };
+  const tree = await get('git/trees/HEAD?recursive=1');
+  if (tree.truncated) throw new Error('the list of files of the repository is incomplete');
+  const remote = new Map(tree.tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]));
+  // From the database, not from memory: a window left open holds old tabs, and would save them over newer ones.
+  await storageWriteQueue;
+  const plans = [];
+  for (const tab of await loadTabs()) plans.push(await planTabSync(tab, remote));
+
+  syncConflicts.clear();
+  for (const plan of plans) {
+    for (const [path, sha] of plan.agreed) recordGithubSaved(path, sha);
+    if (plan.conflicts.length) { syncConflicts.set(plan.tab.id, plan.conflicts); done.conflicts.push(...plan.conflicts.map(c => c.path)); }
+  }
+  for (const { tab, push } of plans) {
+    for (const { path, bytes, sha } of push) {
+      const prompt = getHistory().find(entry => entry.tabId === tab.id)?.prompt;
+      const response = await fetch(`${api}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
+        method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, credentials: 'omit',
+        body: JSON.stringify({
+          message: `Save ${tab.label || tab.id} (${path}) from Super Webapp\n\n${prompt ? `Prompt: ${prompt}\n` : ''}App-Id: ${ensureInstallationId()}`,
+          content: bytesToBase64(bytes), ...(remote.has(path) ? { sha: remote.get(path) } : {})
+        })
+      });
+      if (response.status === 409) { scheduleSync(); continue; } // changed there just now: the next run sees it
+      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).message || `GitHub returned ${response.status}`);
+      recordGithubSaved(path, sha); done.saved.push(path);
     }
   }
-  if (!pending.length) return { saved, conflicts };
-  const treeResponse = await fetch(`${api}/git/trees/HEAD?recursive=1`, { headers, credentials: 'omit', cache: 'no-store' });
-  const tree = await treeResponse.json().catch(() => ({}));
-  if (!treeResponse.ok) throw new Error(tree.message || `GitHub returned ${treeResponse.status}`);
-  if (tree.truncated) throw new Error('the list of files of the repository is incomplete');
-  const remote = Object.fromEntries(tree.tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]));
-  for (const { tab, path, bytes, sha } of pending) {
-    if (remote[path] === sha) { recordGithubSaved(path, sha); continue; }
-    if (remote[path] && remote[path] !== getGithubSaved()[path]) { conflicts.push(path); continue; }
-    const prompt = getHistory().find(entry => entry.tabId === tab.id)?.prompt;
-    const response = await fetch(`${api}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
-      method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, credentials: 'omit',
-      body: JSON.stringify({
-        message: `Save ${tab.label || tab.id} (${path}) from Super Webapp\n\n${prompt ? `Prompt: ${prompt}\n` : ''}App-Id: ${ensureInstallationId()}`,
-        content: bytesToBase64(bytes), ...(remote[path] ? { sha: remote[path] } : {})
-      })
-    });
-    if (response.status === 409) { conflicts.push(path); continue; }
-    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).message || `GitHub returned ${response.status}`);
-    recordGithubSaved(path, sha); saved.push(path);
+  for (const plan of plans) {
+    if (!plan.pull.length) continue;
+    const files = [];
+    for (const { path, sha } of plan.pull) {
+      const bytes = base64ToBytes((await get(`git/blobs/${sha}`)).content.replace(/\s/g, ''));
+      if (await gitBlobSha(bytes) !== sha) throw new Error(`${path} arrived damaged`);
+      files.push({ path, sha, bytes });
+    }
+    if (await pullTab(plan.tab, files)) done.pulled.push(...files.map(file => file.path));
   }
-  const report = conflicts.join(', ');
-  if (report && report !== autosaveConflicts) {
-    addMessage('system', `Not saved, because it also changed in ${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}: ${report}. To replace that version, use Share → GitHub.`);
+  if (done.pulled.length && !isProcessing) setStatus(`Updated from ${GITHUB_APPS_REPO}: ${[...new Set(done.pulled.map(path => path.split('/')[0]))].join(', ')}`, { spinner: false });
+  const report = done.conflicts.join(', ');
+  if (report && report !== syncReport) {
+    addMessage('system', `Changed both here and in ${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}, so nothing was replaced: ${report}. Open the tab to choose which version to keep.`);
   }
-  autosaveConflicts = report;
-  return { saved, conflicts };
+  syncReport = report;
+  updateTabNotice();
+  return done;
+}
+
+async function planTabSync(tab, remote) {
+  const plan = { tab, agreed: [], push: [], pull: [], conflicts: [] }, saved = getGithubSaved(), here = new Set();
+  for (const [path, bytes] of tabRepositoryFiles(tab)) {
+    const sha = await gitBlobSha(bytes), there = remote.get(path), last = saved[path];
+    here.add(path);
+    if (there === sha) { if (last !== sha) plan.agreed.push([path, sha]); }
+    else if (sha === last) { if (there) plan.pull.push({ path, here: sha, sha: there }); } // a file deleted there stays here
+    else if (!there || there === last) plan.push.push({ path, bytes, sha });
+    else plan.conflicts.push({ path, here: sha, repository: there });
+  }
+  const folder = `${githubTabFolderName(tab.id)}/`;
+  if (isBundledTab(tab)) {
+    for (const [path, sha] of remote) {
+      if (path.startsWith(folder) && !here.has(path) && !saved[path] && !NOT_IN_TAB.test(path.slice(folder.length))) plan.pull.push({ path, here: null, sha });
+    }
+  }
+  if (isReadOnlyTab(tab)) plan.pull = []; // it is updated from its upstream
+  // Files of one app belong together: never half of one version and half of the other.
+  if (plan.pull.length && (plan.push.length || plan.conflicts.length)) {
+    plan.conflicts.push(...plan.pull.map(({ path, here, sha }) => ({ path, here, repository: sha })),
+      ...plan.push.map(({ path, sha }) => ({ path, here: sha, repository: remote.get(path) })));
+    plan.pull = []; plan.push = [];
+  }
+  return plan;
+}
+
+// Puts the repository's files in a tab, unless the tab changed since `planned` was read or the builder is at work.
+async function pullTab(planned, files) {
+  const current = (await loadTabs()).find(tab => tab.id === planned.id);
+  if (!current) return false;
+  if (isProcessing || tabVersionKey(current) !== tabVersionKey(planned)) { scheduleSync(SYNC_BUSY_MS); return false; }
+  const updated = clone(current), folder = `${githubTabFolderName(current.id)}/`;
+  for (const { path, bytes } of files) {
+    const name = path.slice(folder.length);
+    if (name === 'index.html') {
+      try { updated.html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+      catch { throw new Error(`${path} is not UTF-8 text`); }
+    } else {
+      const type = updated.project.files[name]?.type || FILE_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+      updated.project.files[name] = { base64: bytesToBase64(bytes), type, size: bytes.length, hash: await hashBytes(bytes) };
+    }
+  }
+  const all = await loadTabs(); // again: the lines above waited
+  const index = all.findIndex(tab => tab.id === current.id);
+  if (isProcessing || index < 0 || tabVersionKey(all[index]) !== tabVersionKey(planned)) { scheduleSync(SYNC_BUSY_MS); return false; }
+  await commitTabMutation(all.map((tab, i) => i === index ? updated : tab), updated, `Updated from ${GITHUB_APPS_REPO}`, current, updated);
+  for (const { path, sha } of files) recordGithubSaved(path, sha);
+  renderNavTabs();
+  return true;
+}
+
+// Declares one side to be the version both last agreed on, so that the other one is the change. The side that loses stays
+// in Version History or in the history of the repository.
+async function settleConflict(tabId, winner) {
+  for (const { path, here, repository } of syncConflicts.get(tabId) || []) {
+    const loser = winner === 'here' ? repository : here;
+    if (loser) recordGithubSaved(path, loser);
+  }
+  syncConflicts.delete(tabId);
+  if (winner === 'repository') usedTabs.delete(tabId); // asked for: load it at once
+  await syncTabs();
+  if (activeTab === tabId) usedTabs.add(tabId);
+  updateTabNotice();
 }
 
 async function commitHistorySnapshot(snapshot, button) {
@@ -2380,9 +2488,9 @@ async function init() {
     storageChannel = 'BroadcastChannel' in window ? new BroadcastChannel('martin-superwebapp-storage') : null;
     if (storageChannel) storageChannel.onmessage = event => { if (event.data?.type === 'tabs-changed') refreshTabsFromDatabase(); };
     sendButton.disabled = false;
-    scheduleAutosave();
-    window.addEventListener('online', () => scheduleAutosave());
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleAutosave(); });
+    scheduleSync();
+    window.addEventListener('online', () => scheduleSync());
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(); });
   } catch (error) {
     storageError(error);
     sendButton.disabled = true;

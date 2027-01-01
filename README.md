@@ -8,9 +8,16 @@ Use **Paste** in the Build header to replace an existing tab with a complete pas
 
 A push to `main` updates that address. Martin's own copy, https://www.monperrus.net/martin/superapp/index.html, is updated by `./deploy.sh` (over ssh). Each address has its own storage.
 
-## Automatic saving
+## Synchronization
 
-With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws_apps`), every change of a tab is committed to `<tab id>/` of that repository a few seconds later, when the app is opened or shown again, or when the phone is online again; a save that failed is tried again every 5 minutes. An imported PWA is saved with all its files. A file that also changed in the repository since the last save is not replaced: the Build tab names it, and Share → GitHub replaces it on purpose. Deleting a tab deletes nothing in the repository. What the tabs store (`localStorage`) is not saved.
+With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws_apps`), every tab is kept the same as its folder `<tab id>/` in that repository, both ways. It runs a few seconds after a change, when the app is opened or shown again, and when the phone is online again; after a failure, again every 5 minutes.
+
+- Changed here: committed, an imported PWA with all its files.
+- Changed in the repository: the tab gets the new version. A tab that was opened since the app started is not reloaded, as it may hold a draft or a recording: it offers **Load it**.
+- Changed on both sides: nothing is replaced. The tab asks which version to keep; the other one stays in Version History or in the repository's history.
+- Not synchronized: new folders, deletions, labels, `README.md`, `project.json` and `tests/`, and what the tabs store (`localStorage`, IndexedDB).
+
+Whoever can write to that repository can run code in the tabs, and a trusted tab can read the saved keys.
 
 ## Inference relay
 
@@ -18,17 +25,11 @@ With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws
 
 A push to `main` that changes the relay tests and deploys it (`.github/workflows/deploy-relay.yml`).
 
-## Breath
-
-`miniapps/breath/index.html` logs how loud it is near a sleeper, 10 times per second, for a breathing reference; it never stores or sends sound. Create an empty tab, then **Paste** the file over it with **Trust this pasted app** ticked: an untrusted tab has no microphone and no storage. Trusted code can read the saved keys, so the file loads no outside code. It also works opened directly.
-
 ## Tests
 
 ```bash
 uv run --no-project --with pytest pytest tests/test_relay.py
 uv run --no-project --with pytest --with playwright pytest tests/test_app.py   # CHROME=path of another Chromium
-uv run --no-project --with pytest pytest tests/test_breath_signal.py   # needs node
-uv run --no-project --with pytest --with pytest-xdist --with playwright pytest -n 6 tests/test_breath_page.py
 ```
 
 ## PWA support
