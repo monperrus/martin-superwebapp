@@ -15,7 +15,8 @@ With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws
 - Changed here: committed, an imported PWA with all its files.
 - Changed in the repository: the tab gets the new version. A tab that was opened since the app started is not reloaded, as it may hold a draft or a recording: it offers **Load it**.
 - Changed on both sides: nothing is replaced. The tab asks which version to keep; the other one stays in Version History or in the repository's history.
-- Not synchronized: new folders, deletions, labels, `README.md`, `project.json` and `tests/`, and what the tabs store (`localStorage`, IndexedDB).
+- A new folder in the repository makes no tab by itself: **Add** in the Build header lists the folders without a tab, if they have a single file. The tab is sandboxed unless trusted, as with Paste.
+- Not synchronized: deletions, labels, `README.md`, `project.json` and `tests/`, and what the tabs store (`localStorage`, IndexedDB).
 
 Whoever can write to that repository can run code in the tabs, and a trusted tab can read the saved keys.
 

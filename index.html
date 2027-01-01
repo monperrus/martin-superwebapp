@@ -124,6 +124,11 @@ body {
   border-radius: 8px;
   font-weight: 700;
 }
+@media (max-width: 430px) { /* six buttons on a phone */
+  .panel-header { padding: 8px; gap: 6px; }
+  .panel-header .badge { display: none; }
+  .panel-header .btn-small { padding: 4px 7px; }
+}
 #messages {
   flex: 1;
   min-height: 0;
@@ -359,6 +364,7 @@ body {
         <span class="badge" id="model-badge">agent</span>
         <div style="display:flex;gap:6px;margin-left:auto" onclick="event.stopPropagation()">
           <button class="btn-small" id="share-btn">Share</button>
+          <button class="btn-small" id="add-btn">Add</button>
           <button class="btn-small" id="import-btn">Import</button>
           <button class="btn-small" id="paste-btn">Paste</button>
           <button class="btn-small" id="history-btn">History</button>
@@ -426,6 +432,25 @@ body {
         <label class="paste-trust"><input id="paste-trusted-input" type="checkbox"> Trust this pasted app — allow it to use Superapp storage. Trusted code can read API keys and GitHub tokens.</label>
         <p class="share-note">This replaces the selected tab’s full source and creates a version-history entry. Pasted code is sandboxed unless trusted.</p>
         <div class="share-actions"><button class="btn-small" id="replace-pasted-tab-btn">Replace tab</button></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Add a mini-app of the repository bottom sheet -->
+<div class="modal-overlay" id="add-modal" onclick="closeAddModal()">
+  <div class="modal-sheet" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <span>Add from mws_apps</span>
+      <button class="btn-small" onclick="closeAddModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="share-form">
+        <label>Mini-app <select id="add-app-select"></select></label>
+        <label>Name <input id="add-label-input" type="text" maxlength="24" placeholder="from its title"></label>
+        <label class="paste-trust"><input id="add-trusted-input" type="checkbox"> Trust this app — allow it to use Superapp storage and the microphone. Trusted code can read API keys and GitHub tokens.</label>
+        <div class="share-note" id="add-status"></div>
+        <div class="share-actions"><button class="btn-small" id="add-app-btn">Add tab</button></div>
       </div>
     </div>
   </div>
@@ -1620,6 +1645,60 @@ async function replaceTabFromPaste() {
   } catch (error) { storageError(error); }
   finally { button.disabled = false; }
 }
+// ── Add a mini-app that is in the repository but has no tab ──
+let addableApps = new Map(), addListing = 0; // tab id -> git hash of its index.html
+function setAddStatus(text, error = false) {
+  const status = document.getElementById('add-status');
+  status.textContent = text; status.style.color = error ? 'var(--danger)' : '';
+}
+function closeAddModal() { document.getElementById('add-modal').classList.remove('open'); }
+async function openAddModal() {
+  const listing = ++addListing, select = document.getElementById('add-app-select'), button = document.getElementById('add-app-btn');
+  addableApps = new Map(); select.replaceChildren(); button.disabled = true;
+  document.getElementById('add-label-input').value = '';
+  document.getElementById('add-trusted-input').checked = false;
+  document.getElementById('add-modal').classList.add('open');
+  const api = githubAppsApi();
+  if (!api) { setAddStatus('Add a GitHub token in Share first.', true); return; }
+  setAddStatus('Looking…');
+  try {
+    const files = await api.files(), ids = new Set(['build', ...(await loadTabs()).map(tab => tab.id)]), several = [];
+    if (listing !== addListing) return; // closed and opened again
+    for (const [path, sha] of files) {
+      const folder = path.endsWith('/index.html') ? path.slice(0, -'/index.html'.length) : '';
+      // a folder that would not be the one of its tab cannot be synchronized
+      if (!folder || folder.includes('/') || ids.has(folder) || githubTabFolderName(folder) !== folder) continue;
+      // Chrome does not ask the service worker for the files of a sandboxed frame: an app of several files would be blank
+      if ([...files.keys()].some(name => name !== path && name.startsWith(`${folder}/`) && !NOT_IN_TAB.test(name.slice(folder.length + 1)))) several.push(folder);
+      else addableApps.set(folder, sha);
+    }
+    select.replaceChildren(...[...addableApps.keys()].sort().map(id => new Option(id, id)));
+    button.disabled = !addableApps.size;
+    setAddStatus([addableApps.size ? '' : 'There is no other mini-app to add.', several.length ? `Not possible, as they have several files: ${several.join(', ')}.` : ''].filter(Boolean).join(' '));
+  } catch (error) { if (listing === addListing) setAddStatus(error.message, true); }
+}
+async function addAppFromRepository() {
+  const id = document.getElementById('add-app-select').value, sha = addableApps.get(id), api = githubAppsApi(), path = `${id}/index.html`;
+  if (!sha || !api) return;
+  const name = document.getElementById('add-label-input').value.trim(), trusted = document.getElementById('add-trusted-input').checked;
+  const button = document.getElementById('add-app-btn'); button.disabled = true;
+  setAddStatus('Downloading…');
+  try {
+    const tab = { id, label: name, html: '', access: TAB_ACCESS_READ_WRITE, shared: true, ...(trusted ? { trusted: true } : {}) };
+    await putRepositoryFile(tab, path, await api.blob(path, sha));
+    tab.label ||= importedLabel(new DOMParser().parseFromString(tab.html, 'text/html').title || id);
+    await withSyncLock(async () => {
+      await storageWriteQueue;
+      const all = await loadTabs();
+      if (all.some(other => other.id === id)) throw new Error(`There is already a tab "${id}".`);
+      await commitTabMutation([...all, tab], tab, `Added from ${GITHUB_APPS_REPO}`, null, tab);
+      recordGithubSaved(path, sha);
+    });
+    renderNavTabs(); activateTab(id); closeAddModal();
+    addMessage('system', `Added "${tab.label}" from ${GITHUB_APPS_REPO}/${id}.`);
+  } catch (error) { setAddStatus(`Could not add it: ${error.message}`, true); }
+  finally { button.disabled = false; }
+}
 function resetImportPreview() {
   pendingImport = null;
   document.getElementById('import-preview').classList.remove('visible');
@@ -2216,30 +2295,61 @@ let syncTimer = null, syncRunning = null, syncReport = '';
 const syncConflicts = new Map(); // tab id -> [{ path, here, repository }]: git hashes of the two versions
 
 function scheduleSync(delay = 3000) { clearTimeout(syncTimer); syncTimer = setTimeout(syncTabs, delay); }
+// One window at a time; without locks, one run at a time in this window.
+function withSyncLock(run) {
+  const result = (syncRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
+  syncRunning = result.catch(() => {});
+  return result;
+}
 function syncTabs() {
   const run = () => syncTabsWithGithub().catch(error => { if (!isProcessing) setStatus(`Not synchronized with GitHub: ${error.message}`, { spinner: false }); scheduleSync(SYNC_RETRY_MS); });
-  // One window at a time; without locks, one run at a time in this window.
-  syncRunning = (syncRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
-  return syncRunning;
+  return withSyncLock(run);
+}
+
+// Reads the repository of the apps; null without a token.
+function githubAppsApi() {
+  const token = localStorage.getItem(GITHUB_TOKEN_KEY)?.trim();
+  if (!token) return null;
+  const url = `https://api.github.com/repos/${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}`;
+  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+  const get = async path => {
+    const response = await fetch(`${url}/${path}`, { headers, credentials: 'omit', cache: 'no-store' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.message || `GitHub returned ${response.status}`);
+    return body;
+  };
+  return {
+    url, headers,
+    async files() { // path -> git hash
+      const tree = await get('git/trees/HEAD?recursive=1');
+      if (tree.truncated) throw new Error('the list of files of the repository is incomplete');
+      return new Map(tree.tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]));
+    },
+    async blob(path, sha) {
+      const bytes = base64ToBytes((await get(`git/blobs/${sha}`)).content.replace(/\s/g, ''));
+      if (await gitBlobSha(bytes) !== sha) throw new Error(`${path} arrived damaged`);
+      return bytes;
+    }
+  };
+}
+async function putRepositoryFile(tab, path, bytes) {
+  const name = path.slice(githubTabFolderName(tab.id).length + 1);
+  if (name === 'index.html') {
+    try { tab.html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+    catch { throw new Error(`${path} is not UTF-8 text`); }
+  } else {
+    const type = tab.project.files[name]?.type || FILE_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+    tab.project.files[name] = { base64: bytesToBase64(bytes), type, size: bytes.length, hash: await hashBytes(bytes) };
+  }
 }
 
 // The side that changed since the last synchronization wins; if both did, nothing moves until settleConflict().
 // getGithubSaved() holds the hash on which both sides last agreed.
 async function syncTabsWithGithub() {
   const done = { saved: [], pulled: [], conflicts: [] };
-  const token = localStorage.getItem(GITHUB_TOKEN_KEY)?.trim();
-  if (!token || !navigator.onLine) return done;
-  const api = `https://api.github.com/repos/${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}`;
-  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
-  const get = async path => {
-    const response = await fetch(`${api}/${path}`, { headers, credentials: 'omit', cache: 'no-store' });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.message || `GitHub returned ${response.status}`);
-    return body;
-  };
-  const tree = await get('git/trees/HEAD?recursive=1');
-  if (tree.truncated) throw new Error('the list of files of the repository is incomplete');
-  const remote = new Map(tree.tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]));
+  const api = githubAppsApi();
+  if (!api || !navigator.onLine) return done;
+  const remote = await api.files();
   // From the database, not from memory: a window left open holds old tabs, and would save them over newer ones.
   await storageWriteQueue;
   const plans = [];
@@ -2253,8 +2363,8 @@ async function syncTabsWithGithub() {
   for (const { tab, push } of plans) {
     for (const { path, bytes, sha } of push) {
       const prompt = getHistory().find(entry => entry.tabId === tab.id)?.prompt;
-      const response = await fetch(`${api}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
-        method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, credentials: 'omit',
+      const response = await fetch(`${api.url}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
+        method: 'PUT', headers: { ...api.headers, 'Content-Type': 'application/json' }, credentials: 'omit',
         body: JSON.stringify({
           message: `Save ${tab.label || tab.id} (${path}) from Super Webapp\n\n${prompt ? `Prompt: ${prompt}\n` : ''}App-Id: ${ensureInstallationId()}`,
           content: bytesToBase64(bytes), ...(remote.has(path) ? { sha: remote.get(path) } : {})
@@ -2268,11 +2378,7 @@ async function syncTabsWithGithub() {
   for (const plan of plans) {
     if (!plan.pull.length) continue;
     const files = [];
-    for (const { path, sha } of plan.pull) {
-      const bytes = base64ToBytes((await get(`git/blobs/${sha}`)).content.replace(/\s/g, ''));
-      if (await gitBlobSha(bytes) !== sha) throw new Error(`${path} arrived damaged`);
-      files.push({ path, sha, bytes });
-    }
+    for (const { path, sha } of plan.pull) files.push({ path, sha, bytes: await api.blob(path, sha) });
     if (await pullTab(plan.tab, files)) done.pulled.push(...files.map(file => file.path));
   }
   if (done.pulled.length && !isProcessing) setStatus(`Updated from ${GITHUB_APPS_REPO}: ${[...new Set(done.pulled.map(path => path.split('/')[0]))].join(', ')}`, { spinner: false });
@@ -2316,17 +2422,8 @@ async function pullTab(planned, files) {
   const current = (await loadTabs()).find(tab => tab.id === planned.id);
   if (!current) return false;
   if (isProcessing || tabVersionKey(current) !== tabVersionKey(planned)) { scheduleSync(SYNC_BUSY_MS); return false; }
-  const updated = clone(current), folder = `${githubTabFolderName(current.id)}/`;
-  for (const { path, bytes } of files) {
-    const name = path.slice(folder.length);
-    if (name === 'index.html') {
-      try { updated.html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
-      catch { throw new Error(`${path} is not UTF-8 text`); }
-    } else {
-      const type = updated.project.files[name]?.type || FILE_TYPES[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
-      updated.project.files[name] = { base64: bytesToBase64(bytes), type, size: bytes.length, hash: await hashBytes(bytes) };
-    }
-  }
+  const updated = clone(current);
+  for (const { path, bytes } of files) await putRepositoryFile(updated, path, bytes);
   const all = await loadTabs(); // again: the lines above waited
   const index = all.findIndex(tab => tab.id === current.id);
   if (isProcessing || index < 0 || tabVersionKey(all[index]) !== tabVersionKey(planned)) { scheduleSync(SYNC_BUSY_MS); return false; }
@@ -2586,6 +2683,8 @@ async function init() {
 
   // Sharing
   document.getElementById('share-btn').onclick = openShareModal;
+  document.getElementById('add-btn').onclick = openAddModal;
+  document.getElementById('add-app-btn').onclick = addAppFromRepository;
   document.getElementById('import-btn').onclick = openImportModal;
   document.getElementById('paste-btn').onclick = openPasteModal;
   document.getElementById('replace-pasted-tab-btn').onclick = replaceTabFromPaste;

@@ -76,6 +76,7 @@ def browser():
 @pytest.fixture
 def app(browser):
     context = browser.new_context(service_workers="block")
+    context.set_default_timeout(10_000)
     world = World()
     context.route("**/*", world.handle)
     page = context.new_page()
@@ -294,6 +295,88 @@ def test_an_app_of_several_files_changes_as_a_whole(app):
     page.evaluate("settleConflict('t', 'repository')")
     assert html(page) == "x2" and world.repo["t/a.js"] == b"a3"
     assert save(page) == NOTHING
+
+
+def add(page, app_id, trusted=False, name=""):
+    page.evaluate("activateTab('build')")
+    page.click("#add-btn")
+    page.wait_for_selector("#add-app-btn:enabled")
+    page.select_option("#add-app-select", app_id)
+    page.fill("#add-label-input", name)
+    page.set_checked("#add-trusted-input", trusted)
+    page.click("#add-app-btn")
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_an_app_of_the_repository_is_added(app, trusted):
+    page, world = app
+    agreed(page, world)
+    world.repo.update({"breath/index.html": "<title>Breath é</title>1".encode(), "breath/README.md": b"r", "breath/tests/t.py": b"",
+                       "README.md": b"", "build/index.html": b"", "a b/index.html": b"", "nohtml/x.js": b"", "deep/er/index.html": b""})
+    page.click("#add-btn")
+    page.wait_for_selector("#add-app-btn:enabled")
+    assert page.evaluate("[...document.getElementById('add-app-select').options].map(o => o.value)") == ["breath"]
+    page.click("#add-modal .modal-header button")
+    add(page, "breath", trusted)
+    page.wait_for_selector("#pane-breath.active")
+    tab = page.evaluate("loadTabs().then(all => all.find(t => t.id === 'breath'))")
+    assert (tab["label"], tab["html"], tab["shared"], tab.get("trusted", False), "project" in tab) == \
+        ("Breath é", "<title>Breath é</title>1", True, trusted, False)
+    assert ("allow-same-origin" in page.evaluate("tabIframes.breath.getAttribute('sandbox')")) == trusted
+    assert page.is_hidden("#add-modal") and html(page) == "<p>1</p>"
+    assert save(page) == NOTHING and len(world.puts) == 1
+    world.repo["breath/index.html"] = b"2"  # from now on, a tab like the others
+    assert save(page)["pulled"] == ["breath/index.html"]
+    page.evaluate("activateTab('build')")
+    page.click("#add-btn")
+    page.wait_for_function("document.getElementById('add-status').textContent.includes('no other mini-app')")
+    assert page.is_disabled("#add-app-btn")
+
+
+def test_an_app_of_several_files_is_not_offered(app):
+    page, world = app
+    world.repo.update({"pwa/index.html": b"<script src=a.js></script>", "pwa/a.js": b"1"})
+    page.click("#add-btn")
+    page.wait_for_function("document.getElementById('add-status').textContent.includes('several files: pwa.')")
+    assert page.is_disabled("#add-app-btn")
+
+
+def test_a_damaged_app_is_not_added(app):
+    page, world = app
+    world.repo["breath/index.html"] = b"<p>1</p>"
+    world.damage = lambda data: data[:-1]
+    add(page, "breath")
+    page.wait_for_function("document.getElementById('add-status').textContent.includes('arrived damaged')")
+    assert page.evaluate("loadTabs()") == []
+
+
+def test_adding_from_a_window_with_old_tabs_keeps_the_others(app):
+    page, world = app
+    agreed(page, world)
+    world.repo["breath/index.html"] = b"b"
+    page.evaluate("tabs = []; 1")
+    add(page, "breath")
+    page.wait_for_selector("#pane-breath.active")
+    assert page.evaluate("loadTabs().then(all => all.map(t => t.id))") == ["t", "breath"]
+
+
+def test_adding_needs_a_token(app):
+    page, _ = app
+    page.evaluate("localStorage.removeItem('github_token')")
+    page.click("#add-btn")
+    assert "GitHub token" in page.inner_text("#add-status") and page.is_disabled("#add-app-btn")
+
+
+@pytest.mark.parametrize("width", [360, 412])
+def test_the_buttons_of_the_header_fit(app, width):
+    page, _ = app
+    page.set_viewport_size({"width": width, "height": 800})
+    right = page.evaluate("Math.max(...[...document.querySelectorAll('#panel-header button')].map(b => b.getBoundingClientRect().right))")
+    assert right <= width
+    if os.environ.get("SHOTS"):
+        page.screenshot(path=f"{os.environ['SHOTS']}/header-{width}.png")
+        page.evaluate("document.getElementById('add-modal').classList.add('open')")
+        page.screenshot(path=f"{os.environ['SHOTS']}/add-{width}.png")
 
 
 def test_a_failed_save_is_tried_again(app):
