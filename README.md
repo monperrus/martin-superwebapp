@@ -16,11 +16,17 @@ With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws
 
 A push to `main` that changes the relay tests and deploys it (`.github/workflows/deploy-relay.yml`).
 
+## Breath
+
+`miniapps/breath/index.html` logs how loud it is near a sleeper, 10 times per second, for a breathing reference; it never stores or sends sound. Create an empty tab, then **Paste** the file over it with **Trust this pasted app** ticked: an untrusted tab has no microphone and no storage. Trusted code can read the saved keys, so the file loads no outside code. It also works opened directly.
+
 ## Tests
 
 ```bash
 uv run --no-project --with pytest pytest tests/test_relay.py
 uv run --no-project --with pytest --with playwright pytest tests/test_app.py   # CHROME=path of another Chromium
+uv run --no-project --with pytest pytest tests/test_breath_signal.py   # needs node
+uv run --no-project --with pytest --with pytest-xdist --with playwright pytest -n 6 tests/test_breath_page.py
 ```
 
 ## PWA support
