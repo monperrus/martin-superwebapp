@@ -14,6 +14,8 @@ With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws
 
 `inference.luj.fr` refuses calls from web pages (no CORS). `server/superapp-luj.py`, deployed as `https://www.monperrus.net/martin/superapp-luj.py`, makes the call instead: it answers at once with a job id and the app polls, because the gateway of the server stops a script after 30 s. The app sends its own API key; the relay never stores it. To use it, choose that URL in the settings, with a key of luj.fr, the model `deepseek-v4.1-flash` and a timeout of 10 min: a long page takes more than the default 3.
 
+A push to `main` that changes the relay tests and deploys it (`.github/workflows/deploy-relay.yml`).
+
 ## Tests
 
 ```bash
