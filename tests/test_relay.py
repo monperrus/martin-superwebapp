@@ -107,3 +107,58 @@ def test_limit_and_cleanup(call):
     os.utime(call.jobs / f"{0:032}.run", (time.time() - 1000,) * 2)
     assert call("GET", f"job={0:032}")[0] == 504
     assert call("POST", body=b"{}")[0] == 202
+
+
+NAMES = ("index.html", "manifest.webmanifest", "service-worker.js", "icons/icon.svg")
+SOURCES = """
+class Refused(Exception):
+    def __init__(self, status, message, fix):
+        self.status, self.message, self.fix = status, message, fix
+def claims_of(token):
+    if token == "forged": raise Refused("401", "not signed by GitHub", "")
+    return token
+def check(name, claims):
+    if (name, claims) != ("superapp-luj", "main"): raise Refused("403", "not this branch", "")
+"""
+
+
+@pytest.fixture
+def install(tmp_path):
+    (tmp_path / "_endpoint_sources.py").write_text(SOURCES)
+    app = tmp_path / "superapp"
+    (app / "icons").mkdir(parents=True)
+    for name in NAMES:
+        (app / name).write_text("old")
+
+    def run(files, authorization="Bearer main"):
+        env = {"REQUEST_METHOD": "POST", "QUERY_STRING": "install", "SUPERAPP_DIR": str(app), "PYTHONPATH": str(tmp_path),
+               "HTTP_AUTHORIZATION": authorization}
+        out = subprocess.run([sys.executable, SCRIPT], input=json.dumps({"files": files}).encode(), env=env, capture_output=True,
+                             timeout=5, check=True)
+        head, answer = out.stdout.split(b"\n\n", 1)
+        return int(head.split()[1]), json.loads(answer), {name: (app / name).read_text() for name in NAMES}
+    run.app = app
+    return run
+
+
+OLD = dict.fromkeys(NAMES, "old")
+NEW = {**OLD, "index.html": "né"}
+
+
+def test_install(install):
+    assert install(NEW) == (200, {"changed": ["index.html"]}, NEW)
+    assert install(NEW)[1] == {"changed": []}
+    assert (install.app / "index.html").stat().st_mode & 0o777 == 0o644
+    assert sorted(p.name for p in install.app.iterdir()) == ["icons", "index.html", "manifest.webmanifest", "service-worker.js"]
+
+
+@pytest.mark.parametrize("authorization, status", [("", 401), ("Basic main", 401), ("Bearer forged", 401), ("Bearer other", 403)])
+def test_only_the_ci_of_main_installs(install, authorization, status):
+    answer = install(NEW, authorization)
+    assert (answer[0], answer[2]) == (status, OLD)
+
+
+@pytest.mark.parametrize("files", [{}, {"index.html": "x"}, {**NEW, "../x.py": "x"}, {**NEW, "index.html": ""}, {**NEW, "index.html": 1}, None])
+def test_only_the_whole_app_is_installed(install, files):
+    answer = install(files)
+    assert (answer[0], answer[2]) == (400, OLD)

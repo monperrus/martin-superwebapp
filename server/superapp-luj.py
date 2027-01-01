@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Relay of the Super Webapp to the chat completions of inference.luj.fr, which refuses calls from web pages (no CORS).
+"""Server side of the Super Webapp: relay to inference.luj.fr, which refuses calls from web pages (no CORS), and install.
 
 CGI, deployed as https://www.monperrus.net/martin/superapp-luj.py. The gateway kills a script after 30 s and a
 completion may take minutes, so the call is made by a detached process and the page polls:
@@ -9,6 +9,11 @@ completion may take minutes, so the call is made by a detached process and the p
 
 The caller brings the key. It goes to the detached process through a pipe and is never written.
 Answers are kept for an hour, so that one lost on a mobile network can be asked for again.
+
+  POST ?install {"files": {NAME: TEXT}}, with Authorization: Bearer <GitHub Actions OIDC token>   -> 200 {"changed": [NAME]}
+
+puts a new version of the app live, in superapp/ beside this file. Only the CI of main of this repository can: the token
+must satisfy the rule under which this very file is deployed (_endpoint_sources.py, on the server).
 """
 from __future__ import annotations
 
@@ -18,6 +23,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +37,8 @@ MAX_BODY = 8_000_000
 MAX_RUNNING = 8
 MAX_SECONDS = 900
 KEEP_SECONDS = 3600
+APP = Path(os.environ.get("SUPERAPP_DIR", Path(__file__).resolve().parent / "superapp"))
+APP_FILES = {"index.html", "manifest.webmanifest", "service-worker.js", "icons/icon.svg"}
 JOB_RE = re.compile(r"[A-Za-z0-9_-]{32}")
 
 
@@ -83,6 +91,35 @@ def start() -> None:
     reply(202, json.dumps({"job": job}).encode())
 
 
+def install() -> None:
+    import _endpoint_sources as sources  # beside this file on the server
+
+    scheme, _, token = os.environ.get("HTTP_AUTHORIZATION", "").partition(" ")
+    try:
+        if scheme != "Bearer":
+            raise sources.Refused("401", "Authorization: Bearer <GitHub Actions OIDC token> is missing", "")
+        sources.check("superapp-luj", sources.claims_of(token.strip()))
+    except sources.Refused as refused:
+        return reply(int(refused.status), error(f"{refused.message}. {refused.fix}"))
+    try:
+        files = json.loads(sys.stdin.buffer.read(MAX_BODY))["files"]
+        if set(files) != APP_FILES or not all(isinstance(text, str) and text for text in files.values()):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        return reply(400, error(f"The files must be these, none empty: {', '.join(sorted(APP_FILES))}"))
+    changed = []
+    for name in sorted(files):
+        target, data = APP / name, files[name].encode()
+        if target.exists() and target.read_bytes() == data:
+            continue
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".new-", delete=False) as new:
+            new.write(data)
+        os.chmod(new.name, 0o644)
+        os.replace(new.name, target)  # a visitor gets the old file or the new one, whole
+        changed.append(name)
+    reply(200, json.dumps({"changed": changed}).encode())
+
+
 def work(job: str) -> None:
     authorization, body = sys.stdin.buffer.read().split(b"\n", 1)
     request = urllib.request.Request(UPSTREAM, data=body, headers={
@@ -125,6 +162,8 @@ def poll() -> None:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
         work(sys.argv[2])
+    elif os.environ.get("REQUEST_METHOD") == "POST" and os.environ.get("QUERY_STRING") == "install":
+        install()
     elif os.environ.get("REQUEST_METHOD") == "POST":
         start()
     else:

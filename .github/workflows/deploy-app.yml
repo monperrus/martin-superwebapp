@@ -1,0 +1,23 @@
+name: deploy app
+on:
+  push:
+    branches: [main]
+    paths: [index.html, manifest.webmanifest, service-worker.js, icons/**, tests/test_app.py, server/install.py, .github/workflows/deploy-app.yml]
+  workflow_dispatch:
+concurrency: deploy-app
+permissions:
+  contents: read
+  id-token: write # proves to the server which repo and branch this is
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main # re-running an old job does not bring an old version back
+      - name: Test the app
+        run: |
+          pip install -q pytest pytest-xdist playwright
+          CHROME=$(which google-chrome) pytest -q -n 4 tests/test_app.py
+      - name: Put it live at www.monperrus.net
+        run: python3 server/install.py

@@ -6,7 +6,7 @@ Use **Paste** in the Build header to replace an existing tab with a complete pas
 
 **Live demo:** https://monperrus.github.io/martin-superwebapp/
 
-A push to `main` updates that address. Martin's own copy, https://www.monperrus.net/martin/superapp/index.html, is updated by `./deploy.sh` (over ssh). Each address has its own storage.
+A push to `main` updates that address and Martin's own copy, https://www.monperrus.net/martin/superapp/index.html; the latter once the tests of the app pass (`.github/workflows/deploy-app.yml`). Each address has its own storage.
 
 ## Synchronization
 
@@ -15,7 +15,7 @@ With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws
 - Changed here: committed, an imported PWA with all its files.
 - Changed in the repository: the tab gets the new version. A tab that was opened since the app started is not reloaded, as it may hold a draft or a recording: it offers **Load it**.
 - Changed on both sides: nothing is replaced. The tab asks which version to keep; the other one stays in Version History or in the repository's history.
-- A new folder in the repository makes no tab by itself: **Add** in the Build header lists the folders without a tab, if they have a single file. The tab is sandboxed unless trusted, as with Paste.
+- A new folder in the repository makes no tab by itself: **Add** in the Build header lists the folders without a tab. The tab is sandboxed unless trusted, as with Paste.
 - Not synchronized: deletions, labels, `README.md`, `project.json` and `tests/`, and what the tabs store (`localStorage`, IndexedDB).
 
 Whoever can write to that repository can run code in the tabs, and a trusted tab can read the saved keys.
@@ -39,9 +39,9 @@ Ships with a web app manifest and service worker, so it can be installed as a Pr
 
 ## Import a PWA
 
-Use **Import** in the Build header to inspect and snapshot a public HTTPS PWA URL as an editable tab. The importer captures the entry HTML and its CORS-readable, same-origin static resources (scripts, styles, images, fonts, media, and static module dependencies), then serves the snapshot offline through this app's service worker. The imported code is sandboxed and cannot access this app's local storage, API key, GitHub token, or DOM.
+Use **Import** in the Build header to inspect and snapshot a public HTTPS PWA URL as an editable tab. The importer captures the entry HTML and its CORS-readable, same-origin static resources (scripts, styles, images, fonts, media, and static module dependencies), then shows them as one page, with every file inside, so that it works offline and in a sandbox. The imported code is sandboxed and cannot access this app's local storage, API key, GitHub token, or DOM.
 
-The source site must allow browser CORS requests. Server-side code, authenticated data, dynamic resource URLs, and the source app's existing browser storage cannot be copied; skipped or remote dependencies are reported before import. Imported snapshots can be edited through Build's tab-file tools and restored through Version History.
+The source site must allow browser CORS requests. Server-side code, authenticated data, files whose address the code builds or fetches while it runs, workers, and the source app's existing browser storage cannot be copied; skipped or remote dependencies are reported before import. Imported snapshots can be edited through Build's tab-file tools and restored through Version History.
 
 ## Share a tab
 
