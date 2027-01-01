@@ -1,7 +1,6 @@
-const CACHE_NAME = 'martin-superwebapp-v8';
+const CACHE_NAME = 'martin-superwebapp-v9';
 const CACHE_PREFIX = 'martin-superwebapp-';
 const APP_ASSETS = [
-  './',
   './index.html',
   './manifest.webmanifest',
   './icons/icon.svg'
@@ -87,6 +86,8 @@ self.addEventListener('fetch', event => {
 
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  // The rest of the site, such as the inference relay, is not part of the app and never cached.
+  if (!url.href.startsWith(self.registration.scope)) return;
 
   if (url.pathname.includes('/__pwa__/')) {
     event.respondWith(bundledResponse(url).catch(() => new Response('Could not load imported PWA.', { status: 500 })));

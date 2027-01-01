@@ -3,7 +3,7 @@
   "short_name": "SuperApp",
   "description": "Martin's personal mobile-first progressive web app, self-built with AI.",
   "id": "/martin-superwebapp/",
-  "start_url": "./",
+  "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "background_color": "#0d1117",

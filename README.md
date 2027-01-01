@@ -6,6 +6,21 @@ Use **Paste** in the Build header to replace an existing tab with a complete pas
 
 **Live demo:** https://monperrus.github.io/martin-superwebapp/
 
+## Automatic saving
+
+With a GitHub token set in Share (**Contents: read and write** on `monperrus/mws_apps`), every change of a tab is committed to `<tab id>/` of that repository a few seconds later, or when the phone is online again. An imported PWA is saved with all its files. A file that also changed in the repository since the last save is not replaced: the Build tab names it, and Share → GitHub replaces it on purpose. Deleting a tab deletes nothing in the repository. What the tabs store (`localStorage`) is not saved.
+
+## Inference relay
+
+`inference.luj.fr` refuses calls from web pages (no CORS). `server/superapp-luj.py`, to be deployed as `https://www.monperrus.net/martin/superapp-luj.py`, makes the call instead: it answers at once with a job id and the app polls, because the gateway of the server stops a script after 30 s. The app sends its own API key; the relay never stores it. To use it, choose that URL in the settings, with a key of luj.fr.
+
+## Tests
+
+```bash
+uv run --no-project --with pytest pytest tests/test_relay.py
+uv run --no-project --with pytest --with playwright pytest tests/test_app.py   # CHROME=path of another Chromium
+```
+
 ## PWA support
 
 Ships with a web app manifest and service worker, so it can be installed as a Progressive Web App and reopened offline after the core assets have been cached once.

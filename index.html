@@ -513,6 +513,7 @@ const DEFAULT_TIMEOUT_MIN = 3;
 const GITHUB_TOKEN_KEY = 'github_token';
 const GITHUB_APPS_OWNER = 'monperrus';
 const GITHUB_APPS_REPO = 'mws_apps';
+const GITHUB_SAVED_KEY = 'msw_github_saved'; // path in the repository -> git hash of what this installation saved last
 const INSTALLATION_ID_KEY = 'msw_installation_id';
 const USERNAME_KEY = 'msw_username';
 const CONFIGS_KEY     = 'agent_configs';
@@ -649,6 +650,7 @@ async function commitTabMutation(nextTabs, tab, prompt, previousTab, currentTab)
   });
   tabs = clone(nextTabs); historyEntries = await loadHistory();
   storageChannel?.postMessage({ type: 'tabs-changed' });
+  scheduleAutosave();
   if (!persistenceRequested) { persistenceRequested = true; navigator.storage?.persist?.().then(granted => { const tx = appDatabase.transaction('meta', 'readwrite'); tx.objectStore('meta').put({ key: 'persistence', value: !!granted, checkedAt: Date.now() }); return transactionDone(tx); }).catch(() => {}); }
 }
 
@@ -854,7 +856,7 @@ function loadConfig(name) {
   if (!cfg) return false;
   document.getElementById('api-key-input').value = cfg.apiKey || '';
   document.getElementById('model-select').value = cfg.model || 'gpt-4o';
-  const url = cfg.apiUrl || INFERENCE_URLS[0];
+  const url = cfg.apiUrl || DEFAULT_INFERENCE_URL;
   selectApiUrl(url);
   document.getElementById('model-badge').textContent = cfg.model || 'gpt-4o';
   localStorage.setItem(API_KEY_KEY, cfg.apiKey || '');
@@ -894,6 +896,7 @@ function deleteConfig(name) {
 }
 
 const INFERENCE_URLS = [
+  "https://www.monperrus.net/martin/superapp-luj.py",
   "https://openrouter.ai/api/v1",
   "https://api.z.ai/api/coding/paas/v4",
   "https://integrate.api.nvidia.com/v1",
@@ -901,6 +904,7 @@ const INFERENCE_URLS = [
   "https://opencode.ai/zen/v1",
   "https://gpu1.eecs.kth.se/services/ollama-keys/v1"
 ];
+const DEFAULT_INFERENCE_URL = "https://openrouter.ai/api/v1";
 const CUSTOM_URL_VALUE = '__custom__';
 
 // Selects `url` in the API URL dropdown, falling back to the Custom… option
@@ -947,7 +951,7 @@ function loadSettings() {
   } else {
     document.getElementById('api-key-input').value = localStorage.getItem(API_KEY_KEY) || '';
     document.getElementById('model-select').value  = localStorage.getItem(MODEL_KEY)   || 'gpt-4o';
-    selectApiUrl(localStorage.getItem(API_URL_KEY) || INFERENCE_URLS[0]);
+    selectApiUrl(localStorage.getItem(API_URL_KEY) || DEFAULT_INFERENCE_URL);
     document.getElementById('model-badge').textContent = localStorage.getItem(MODEL_KEY) || 'gpt-4o';
     document.getElementById('timeout-input').value = localStorage.getItem(TIMEOUT_KEY) || DEFAULT_TIMEOUT_MIN;
   }
@@ -1128,6 +1132,23 @@ function inferenceNetworkError(error, endpoint) {
   return `Could not reach ${provider} from this browser${reason}. The provider may be offline, or may block browser CORS requests. It must allow ${location.origin} and the Authorization and Content-Type headers. Choose a CORS-enabled provider or use a same-origin proxy.`;
 }
 
+// A relay answers 202 {"job": id} at once; the completion is then asked for until it is there.
+async function awaitRelay(response, url, signal) {
+  let failures = 0;
+  while (response.status === 202) {
+    const { job } = await response.clone().json();
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    signal.throwIfAborted();
+    try {
+      response = await fetch(`${url}?job=${encodeURIComponent(job)}`, { credentials: 'omit', signal });
+      failures = 0;
+    } catch (error) {
+      if (error.name === 'AbortError' || ++failures >= 10) throw error;
+    }
+  }
+  return response;
+}
+
 async function callLLM() {
   const apiKey = document.getElementById('api-key-input').value;
   const model   = document.getElementById('model-select').value;
@@ -1136,7 +1157,8 @@ async function callLLM() {
   if (!apiKey) { addMessage('system', 'Set your API key in settings (tap the Build header).'); return null; }
 
   const qIdx = apiUrl.indexOf('?');
-  const url = qIdx === -1 ? `${apiUrl}/chat/completions` : `${apiUrl.slice(0, qIdx)}/chat/completions${apiUrl.slice(qIdx)}`;
+  // A relay (server/superapp-luj.py) is called at its own address.
+  const url = apiUrl.endsWith('.py') ? apiUrl : qIdx === -1 ? `${apiUrl}/chat/completions` : `${apiUrl.slice(0, qIdx)}/chat/completions${apiUrl.slice(qIdx)}`;
   abortController = new AbortController();
   const controller = abortController;
   let timedOut = false;
@@ -1161,9 +1183,15 @@ async function callLLM() {
     // transient network glitch — one retry
     try { await new Promise(r => setTimeout(r, 500)); response = await fetch(url, opts); }
     catch (e2) {
+      clearTimeout(timeoutId);
       if (e2.name === 'AbortError') { addMessage('error', timedOut ? `Request timed out after ${getTimeoutMin()} min.` : 'Cancelled.'); return null; }
       addMessage('error', inferenceNetworkError(e2, url)); return null;
     }
+  }
+  try { response = await awaitRelay(response, url, controller.signal); }
+  catch (e) {
+    addMessage('error', e.name === 'AbortError' ? (timedOut ? `Request timed out after ${getTimeoutMin()} min.` : 'Cancelled.') : inferenceNetworkError(e, url));
+    return null;
   } finally { clearTimeout(timeoutId); }
   abortController = null;
 
@@ -2140,6 +2168,79 @@ function closeHistoryModal() {
   document.getElementById('history-modal').classList.remove('open');
 }
 
+// ── Autosave: every tab has one home, <tab id>/ in the repository of the apps ──
+function getGithubSaved() { try { return JSON.parse(localStorage.getItem(GITHUB_SAVED_KEY)) || {}; } catch { return {}; } }
+function recordGithubSaved(path, sha) { localStorage.setItem(GITHUB_SAVED_KEY, JSON.stringify({ ...getGithubSaved(), [path]: sha })); }
+function bytesToBase64(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(binary);
+}
+async function gitBlobSha(bytes) {
+  const head = new TextEncoder().encode(`blob ${bytes.length}\0`), blob = new Uint8Array(head.length + bytes.length);
+  blob.set(head); blob.set(bytes, head.length);
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-1', blob)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+function tabRepositoryFiles(tab) {
+  const folder = githubTabFolderName(tab.id);
+  const files = [[`${folder}/index.html`, new TextEncoder().encode(tab.html || '')]];
+  Object.entries(tab.project?.files || {}).forEach(([path, file]) => {
+    files.push([`${folder}/${path}`, Uint8Array.from(atob(file.base64), char => char.charCodeAt(0))]);
+  });
+  return files;
+}
+
+let autosaveTimer = null, autosaveRunning = null, autosaveConflicts = '';
+function scheduleAutosave(delay = 3000) { clearTimeout(autosaveTimer); autosaveTimer = setTimeout(autosaveTabs, delay); }
+function autosaveTabs() {
+  const run = () => saveTabsToGithub().catch(error => setStatus(`Not saved to GitHub: ${error.message}`, { spinner: false }));
+  // One window at a time; without locks, one run at a time in this window.
+  autosaveRunning = (autosaveRunning || Promise.resolve()).then(() => navigator.locks ? navigator.locks.request('msw-autosave', run) : run());
+  return autosaveRunning;
+}
+
+// Saves what changed here since the last save. A file that changed in the repository meanwhile is left as it is there.
+async function saveTabsToGithub() {
+  const token = localStorage.getItem(GITHUB_TOKEN_KEY)?.trim();
+  if (!token || !navigator.onLine) return { saved: [], conflicts: [] };
+  const api = `https://api.github.com/repos/${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}`;
+  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+  const pending = [], conflicts = [], saved = [];
+  for (const tab of getTabs()) {
+    for (const [path, bytes] of tabRepositoryFiles(tab)) {
+      const sha = await gitBlobSha(bytes);
+      if (getGithubSaved()[path] !== sha) pending.push({ tab, path, bytes, sha });
+    }
+  }
+  if (!pending.length) return { saved, conflicts };
+  const treeResponse = await fetch(`${api}/git/trees/HEAD?recursive=1`, { headers, credentials: 'omit', cache: 'no-store' });
+  const tree = await treeResponse.json().catch(() => ({}));
+  if (!treeResponse.ok) throw new Error(tree.message || `GitHub returned ${treeResponse.status}`);
+  if (tree.truncated) throw new Error('the list of files of the repository is incomplete');
+  const remote = Object.fromEntries(tree.tree.filter(entry => entry.type === 'blob').map(entry => [entry.path, entry.sha]));
+  for (const { tab, path, bytes, sha } of pending) {
+    if (remote[path] === sha) { recordGithubSaved(path, sha); continue; }
+    if (remote[path] && remote[path] !== getGithubSaved()[path]) { conflicts.push(path); continue; }
+    const prompt = getHistory().find(entry => entry.tabId === tab.id)?.prompt;
+    const response = await fetch(`${api}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, {
+      method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, credentials: 'omit',
+      body: JSON.stringify({
+        message: `Save ${tab.label || tab.id} (${path}) from Super Webapp\n\n${prompt ? `Prompt: ${prompt}\n` : ''}App-Id: ${ensureInstallationId()}`,
+        content: bytesToBase64(bytes), ...(remote[path] ? { sha: remote[path] } : {})
+      })
+    });
+    if (response.status === 409) { conflicts.push(path); continue; }
+    if (!response.ok) throw new Error((await response.json().catch(() => ({}))).message || `GitHub returned ${response.status}`);
+    recordGithubSaved(path, sha); saved.push(path);
+  }
+  const report = conflicts.join(', ');
+  if (report && report !== autosaveConflicts) {
+    addMessage('system', `Not saved, because it also changed in ${GITHUB_APPS_OWNER}/${GITHUB_APPS_REPO}: ${report}. To replace that version, use Share → GitHub.`);
+  }
+  autosaveConflicts = report;
+  return { saved, conflicts };
+}
+
 async function commitHistorySnapshot(snapshot, button) {
   const token = localStorage.getItem(GITHUB_TOKEN_KEY)?.trim();
   if (!token) {
@@ -2192,6 +2293,7 @@ async function commitHistorySnapshot(snapshot, button) {
       throw new Error(result.message || `GitHub returned ${commitResponse.status}`);
     }
 
+    if (result.content?.sha) recordGithubSaved(`${folderName}/index.html`, result.content.sha);
     const commitUrl = result.commit?.html_url;
     button.textContent = 'Committed ✓';
     button.title = commitUrl ? 'Open commit on GitHub' : '';
@@ -2277,6 +2379,8 @@ async function init() {
     storageChannel = 'BroadcastChannel' in window ? new BroadcastChannel('martin-superwebapp-storage') : null;
     if (storageChannel) storageChannel.onmessage = event => { if (event.data?.type === 'tabs-changed') refreshTabsFromDatabase(); };
     sendButton.disabled = false;
+    scheduleAutosave();
+    window.addEventListener('online', () => scheduleAutosave());
   } catch (error) {
     storageError(error);
     sendButton.disabled = true;
@@ -2340,7 +2444,7 @@ async function init() {
     else {
       document.getElementById('api-key-input').value = localStorage.getItem(API_KEY_KEY) || '';
       document.getElementById('model-select').value  = localStorage.getItem(MODEL_KEY)   || 'gpt-4o';
-      selectApiUrl(localStorage.getItem(API_URL_KEY) || INFERENCE_URLS[0]);
+      selectApiUrl(localStorage.getItem(API_URL_KEY) || DEFAULT_INFERENCE_URL);
       document.getElementById('model-badge').textContent = localStorage.getItem(MODEL_KEY) || 'gpt-4o';
       document.getElementById('timeout-input').value = localStorage.getItem(TIMEOUT_KEY) || DEFAULT_TIMEOUT_MIN;
       setActiveCfgName('');
